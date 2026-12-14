@@ -28,6 +28,8 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "ref": it["ref"],
             "role": it["role"],
             "name": it["accessible_name"],
+            "name_attr": it.get("name_attr", ""),
+            "expanded": it.get("expanded", ""),
             "region": it["region"],
             "in_dialog": it["in_dialog"],
             "tag": it["tag"],

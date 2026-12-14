@@ -7,17 +7,19 @@ import re
 _SLIP_RE = r"tờ dặn|lời nhắn|phiếu nhờ|phiếu yêu cầu|mảnh giấy|giấy nhắn|tờ nhắn|tờ ghi chú|ghi chú|thư dặn"
 _DRAWER_RE = r"ngăn thẻ|ngăn kéo|hộc thẻ|hộc kéo|tủ thẻ"
 _LOCK_RE = r"(?:hộp|ổ|rương|két).*kh(?:óa|oá)|kh(?:óa|oá) đồng"
-_BOOK_CLOSE_RE = r"cận cảnh|gáy sách|ấn bản trên giá|vật phẩm trên giá"
-_STAMP_RE = re.compile(r"\bLC-\d{2,}\b")
+_BOOK_CLOSE_RE = r"cận cảnh (?:ấn bản|sách|vật phẩm)|gáy sách|ấn bản trên giá|vật phẩm trên giá"
+_STAMP_RE = re.compile(r"\bLC[-‐‑– ]\d{2,}\b", re.I)
 
 
-def shelf_positions(snapshot):
+def shelf_positions(snapshot, *, aliases=False):
     """Các vị trí ảnh mà công cụ thị giác đọc được ở bước hiện tại."""
+    pattern = (r"(?:vị trí|ô(?: số)?|ấn bản số|cuốn số|vật phẩm số|sách số)\s*[:#]?\s*([1-6])$"
+               if aliases else r"vị trí (\d)$")
     return sorted(
         int(match[1])
         for r in snapshot.get("refs", [])
         if r.get("role") == "img"
-        and (match := re.search(r"vị trí (\d)$", r.get("name", ""), re.I))
+        and (match := re.search(pattern, r.get("name", ""), re.I))
     )
 
 
@@ -76,7 +78,7 @@ def remember(snapshot, memory, ctx):
             memory["reserve_request"] = req
 
     if re.search(_DRAWER_RE, close, re.I):
-        digit = re.search(r"Ngăn kệ số\s*:?\s*(\d)\b", text, re.I)
+        digit = re.search(r"(?:Ngăn kệ|Ngăn sách|Kệ)\s*(?:số)?\s*:?\s*(\d)\b", text, re.I)
         if not digit:
             digit = re.search(r"(?:ngăn|kệ|hộc|ô|chữ số đầu|số đầu)[^0-9\n]{0,20}(\d)\b", text, re.I)
         if digit:
@@ -86,23 +88,27 @@ def remember(snapshot, memory, ctx):
     changed = bool((ctx or {}).get("page_events", {}).get("room_changed"))
     last = log[-1] if log else {}
 
-    # Ghi nhận nếu lần bấm Mở chốt vừa rồi thất bại (không qua phòng) để chuyển sang cơ hội thứ 2 không phạt.
-    if (
+    # Đối chiếu cảnh báo với lần mở chốt vừa rồi. Không dùng lại mã bị từ chối.
+    rejected = (
         not changed
         and last
         and last.get("ok")
         and re.match(r"Mở chốt", str(last.get("name") or ""), re.I)
-        and last.get("step") != memory.get("_last_failed_unlock_step")
-    ):
+        and (snapshot.get("alerts") or re.search(r"chưa bật được|không khớp|sai tổ hợp|đang kh(?:óa|oá)", text, re.I))
+    )
+    if rejected and last.get("step") != memory.get("_last_failed_unlock_step"):
         memory["_last_failed_unlock_step"] = last.get("step")
         memory["reserve_unlock_attempts"] = int(memory.get("reserve_unlock_attempts") or 0) + 1
-        tried = memory.get("reserve_tried_slot")
+        tried = memory.pop("reserve_tried_slot", None)
         if tried is not None:
             failed = memory.setdefault("reserve_failed_slots", [])
             if tried not in failed:
                 failed.append(tried)
         memory.pop("reserve_retry_slot", None)
         _clear_candidate(memory)
+
+    if rejected:
+        return
 
     is_locked = bool(re.search(r"đang kh(?:óa|oá)|chưa mở", text, re.I))
     lock_opened_text = bool(
@@ -111,11 +117,22 @@ def remember(snapshot, memory, ctx):
     )
 
     hypotheses = memory.setdefault("unverified_hypotheses", [])
-    stamp = _STAMP_RE.search(text)
+    # Chỉ đọc tem trong cận cảnh đang mở, bỏ qua mã khác ở nền.
+    # Tên hộp cận cảnh tùy phiên. Ảnh lớn tương ứng vị trí vừa chọn
+    # cũng phân biệt được bảng tem với hồ sơ và quy chế ở phòng khác.
+    slot = memory.get("reserve_tried_slot")
+    inspected = slot and any(
+        r.get("role") == "img" and re.search(rf"\b{slot}\s*\(cận cảnh\)$", r.get("name", ""), re.I)
+        for r in snapshot.get("refs", [])
+    )
+    book = bool(close and (inspected or re.search(_BOOK_CLOSE_RE, close, re.I)))
+    body = text.partition("Cất lại")[2] if book and "Cất lại" in text else text
+    stamps = list(_STAMP_RE.finditer(body))
+    stamp = stamps[0] if len({s[0] for s in stamps}) == 1 else None
     if (
         stamp
         and not lock_opened_text
-        and (re.search(_BOOK_CLOSE_RE, close, re.I) or is_locked or re.search(r"gáy sách|tem lưu chiểu", text, re.I))
+        and (book or (not close and is_locked and re.search(r"gáy sách|tem lưu chiểu", text, re.I)))
         and isinstance(hypotheses, list)
     ):
         _clear_candidate(memory)
@@ -160,10 +177,11 @@ def remember(snapshot, memory, ctx):
 
 
 def _pick_backup_slot(request: str, failed_slots: list[int], llm_tools) -> int | None:
-    call_chat = llm_tools.get("call_chat") if isinstance(llm_tools, dict) else None
+    call_chat = llm_tools.get("call_chat")
     if not callable(call_chat):
         return None
-    try:
+    # Chỉ hỏi thêm nếu phản hồi đầu không hợp lệ hoặc trùng ô đã bị từ chối.
+    for model in ("gemini-3.8-flash", "gemini-3.5-flash-lite"):
         resp = call_chat(
             system_prompt=(
                 "Quan sát kỹ giá sách 3x2 trong ảnh (hàng trên từ trái sang phải: ô 1, 2, 3; "
@@ -171,18 +189,17 @@ def _pick_backup_slot(request: str, failed_slots: list[int], llm_tools) -> int |
                 'Chỉ trả JSON {"slot": số nguyên từ 1 đến 6}.'
             ),
             user_text=f"Mô tả cần tìm: {request}\nCác ô đã thử sai (tuyệt đối không chọn lại): {failed_slots}",
-            model="gemini-3.8-flash",
-            reasoning_effort="low",
-            max_output_tokens=128,
+            model=model,
+            reasoning_effort="none",
+            max_output_tokens=192,
             temperature=0,
             send_image=True,
         )
-    except Exception:  # noqa: BLE001
-        return None
-    parsed = resp.get("parsed") if isinstance(resp, dict) else None
-    slot = parsed.get("slot") if isinstance(parsed, dict) else None
-    if type(slot) is int and 1 <= slot <= 6 and slot not in failed_slots:
-        return slot
+        parsed = resp.get("parsed") if isinstance(resp, dict) else None
+        value = parsed.get("slot") if isinstance(parsed, dict) else None
+        match = re.fullmatch(r"(?:SLOT_)?([1-6])", str(value).strip(), re.I)
+        if match and int(match[1]) not in failed_slots:
+            return int(match[1])
     return None
 
 
@@ -223,6 +240,19 @@ def decide(snapshot, ctx, llm_tools):
     if unlock_btn and stamp and digit:
         digits = re.sub(r"\D", "", stamp)
         code = f"{digit}{digits[-2:]:0>2}"
+        # Bánh số quay vòng. Đọc lại trạng thái thật sau mỗi lần xoay.
+        wheels = re.findall(r'status "Bánh số ([123])": "?(\d)"?', snapshot.get("ax_tree") or "")
+        if len(wheels) == 3 and len(dict(wheels)) == 3:
+            for i, current in wheels:
+                delta = (int(code[int(i) - 1]) - int(current)) % 10
+                if delta:
+                    direction = "tăng" if delta <= 5 else "giảm"
+                    turn = find(rf"^Bánh số {i}: {direction}$")
+                    if turn:
+                        return click(turn)
+                    break
+            else:
+                return click(unlock_btn)
         return {"type": "set_lock_wheels", "code": code,
                 "reason": "Số ngăn kệ nối với hai chữ số của tem gáy sách"}
 
@@ -244,23 +274,31 @@ def decide(snapshot, ctx, llm_tools):
     if stamp:
         return click(lock)
 
-    if not shelf_positions(snapshot):
+    positions = shelf_positions(snapshot, aliases=True)
+    if not positions:
         return click(find(r"^(?:Đèn|Bật đèn|Công tắc)"))
 
-    # Nếu lần mở khóa 1 thất bại do công cụ thị giác chọn nhầm bìa, dùng model vision mạnh hơn chọn ô khác (vẫn 0 phạt).
-    if unlock_attempts == 1:
+    def pick(slot):
+        target = find(rf"(?:vị trí|(?:ấn bản|cuốn|sách|vật phẩm)(?: số)?)\s+{slot}$")
+        if not target:
+            target = find(rf"(?:vị trí|ô|số)\s*{slot}\b")
+        if not target:
+            return {"type": "wait", "reason": "Chưa xác định được duy nhất nút ứng với ô đã chọn"}
+        memory["reserve_tried_slot"] = slot
+        return click(target)
+
+    # Tool kệ chỉ đọc alt kết thúc bằng "vị trí N". Với nhãn khác, giữ nguyên
+    # tên truy cập và xem ảnh màn hình, cũng dùng nhánh này sau một lần sai.
+    if unlock_attempts == 1 or not shelf_ready(snapshot):
+        if positions != [1, 2, 3, 4, 5, 6]:
+            return {"type": "wait", "reason": "Chờ đủ sáu ảnh để đối chiếu lại"}
         retry_slot = memory.get("reserve_retry_slot")
         if retry_slot is None:
             retry_slot = _pick_backup_slot(request, failed_slots, llm_tools)
             if retry_slot is None:
                 return {"type": "done", "reason": "Không xác định được ô thay thế sau lần thử đầu"}
             memory["reserve_retry_slot"] = retry_slot
-        memory["reserve_tried_slot"] = retry_slot
-        target = (
-            find(rf"(?:vị trí|(?:ấn bản|cuốn|sách|vật phẩm)(?: số)?)\s+{retry_slot}$")
-            or find(rf"(?:vị trí|ô|số)\s*{retry_slot}\b")
-        )
-        return click(target)
+        return pick(retry_slot)
 
     # Chỉ lấy kết quả ở khối công cụ do runtime tạo, không đọc từ nội dung trang.
     prompt = ctx.get("compressed_prompt", "")
@@ -269,15 +307,9 @@ def decide(snapshot, ctx, llm_tools):
         tools = json.loads(raw)
     except ValueError:
         return {"type": "wait", "reason": "Chưa nhận được trạng thái công cụ thị giác"}
-    choice = re.match(r"SLOT_(\d+)\b", str(tools.get("vision_shelf_result") or ""))
+    choice = re.match(r"SLOT_([1-6])\b", str(tools.get("vision_shelf_result") or ""))
     if choice:
-        slot_num = int(choice.group(1))
-        memory["reserve_tried_slot"] = slot_num
-        target = (
-            find(rf"(?:vị trí|(?:ấn bản|cuốn|sách|vật phẩm)(?: số)?)\s+{slot_num}$")
-            or find(rf"(?:vị trí|ô|số)\s*{slot_num}\b")
-        )
-        return click(target)
+        return pick(int(choice[1]))
     if shelf_ready(snapshot) and tools.get("visual_triage_shelf_available"):
         return {"type": "visual_triage_shelf", "query": request, "reason": "So khớp bìa theo tờ dặn"}
     return {"type": "wait", "reason": "Chờ đủ ảnh và công cụ thị giác"}

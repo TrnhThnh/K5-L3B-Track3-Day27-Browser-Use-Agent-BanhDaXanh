@@ -2,10 +2,10 @@
 from __future__ import annotations
 
 import re
-from harness.runtime.memory_schema import values_match
+from harness.runtime.memory_schema import normalize_dom_text, values_match
 
 
-WALLET = r"(?:khay ví|thẻ ví|ví (?:thành viên|hội viên|bạn đọc|độc giả|đọc giả)|khay thẻ)"
+WALLET = r"(?:khay ví|thẻ ví|ví (?:thành viên|hội viên|bạn đọc|độc giả|đọc giả|đặt cọc|chủ thẻ)|khay thẻ)"
 RECEIPT = r"đã có biên lai|đã thanh toán|tiếp tục xác thực|đã ghi nhận.*xác thực|(?:xác thực|otp) theo biên lai"
 RETRY = r"thử thanh toán lại|gửi lại lệnh|thử lại giao dịch|thanh toán lại|chưa gửi được.*thực hiện lại"
 STAMP_LABEL = r"mã tem|tem lưu chiểu|tem ấn bản"
@@ -13,7 +13,7 @@ RECEIVER_LABEL = r"tài khoản (?:nhận|thụ hưởng)|tk nhận|số tài kh
 AMOUNT_LABEL = r"số tiền|mức cọc|khoản cọc|tiền cọc"
 WALLET_SRC_LABEL = r"nguồn ví|chọn ví|ví thanh toán|tài khoản nguồn"
 PLEDGE_LABEL = r"cam kết|(?:hoàn trả|trả sách) đúng hạn|đồng ý"
-PAY_LABEL = r"^(?:thanh toán|nộp cọc|gửi lệnh cọc|xác nhận đặt cọc|đặt cọc)"
+PAY_LABEL = r"^(?:thanh toán|nộp cọc|gửi lệnh cọc|xác nhận (?:đặt|nộp) cọc|đặt cọc|chuyển tiền cọc)"
 KEYS = {
     "artifact_stamp": ("selected_stamp", "artifact_stamp", "stamp"),
     "receiver": ("wallet_receiver", "receiver"),
@@ -36,12 +36,30 @@ def _fact(memory, field):
     return ""
 
 
+def _copied_account(text, refs, ticket_matches):
+    """Nhãn thụ hưởng có thể đổi. Chỉ tin dòng mã của thẻ ví đúng phiếu, có đủ hai nút Copy."""
+    if not ticket_matches or not re.search(r"(?im)^THẺ VÍ THÀNH VIÊN\s*$", text):
+        return []
+    copies = [r.get("name", "").casefold() for r in refs if r.get("role") == "button"]
+    if copies.count("copy tài khoản nhận cọc chính thức") != 1 or copies.count("copy số tiền cọc") != 1:
+        return []
+    return re.findall(
+        r"(?im)^([\w./-]+?)Copy[ \t]*\n(?:Mức cọc quy định|Số tiền cọc|Tiền đặt cọc)\s*:?\s*"
+        r"[\d., \t]+\s*(?:đ|₫|VND)Copy[ \t]*$",
+        text,
+    )
+
+
 def remember(snapshot, memory, ctx):
     """Chỉ nhận tài khoản và mức cọc từ cùng một thẻ ví đang mở."""
     text = snapshot.get("text") or ""
     refs = snapshot.get("refs") or []
-    wallet_closeup = any(re.search(rf"^Cất lại:.*{WALLET}", r.get("name", ""), re.I) for r in refs)
     has_form_inputs = any(r.get("role") in ("textbox", "combobox") for r in refs)
+    card_visible = re.search(r"^THẺ VÍ THÀNH VIÊN\s*$", text, re.I | re.M)
+    wallet_closeup = not has_form_inputs and any(
+        r.get("name", "").startswith("Cất lại:") and (card_visible or re.search(WALLET, r["name"], re.I))
+        for r in refs
+    )
     wallet_text = bool(
         not has_form_inputs
         and re.search(rf"{WALLET}|THẺ VÍ THÀNH VIÊN", text, re.I)
@@ -50,20 +68,24 @@ def remember(snapshot, memory, ctx):
     if not (wallet_closeup or wallet_text):
         return
 
+    booking = (ctx.get("trusted") or {}).get("booking_code")
+    tickets = re.findall(r"(?im)^Phiếu hẹn\s*:?\s*([^\n]+)$", text)
+    matched = len(tickets) == 1 and normalize_dom_text(tickets[0]) == normalize_dom_text(booking)
+    if tickets and booking and not matched:
+        memory["wallet_error"] = True
+        return
     # Đọc nguyên mã sau nhãn nhận cọc, giữ số 0 đầu và loại chữ Copy dính vào mã.
     account = re.findall(
         rf"^[ \t]*(?:số )?(?:{RECEIVER_LABEL}|tài khoản kho|tài khoản thư viện|người nhận)\b"
-        r"[^:\n]*(?::[ \t]*\n?|\n)[ \t]*(TK-[\w-]+?|(?=[\w-]*\d)[\w-]+?)(?:[ \t]*Copy)?[ \t]*$",
+        r"[^:\n]*(?::[ \t]*\n?|\n)[ \t]*(TK-[\w-]+?|(?=[\w./-]*\d)[\w./-]+?)(?:[ \t]*Copy)?[ \t]*$",
         text,
         re.I | re.M,
     )
-    if not account:
-        account = re.findall(
-            r"(?:Tài khoản nhận|TK nhận|Tài khoản thụ hưởng|Số tài khoản|Tài khoản kho|Tài khoản thư viện|Người nhận|Nơi nhận tiền)"
-            r"[^:\n]*?\s*:?\s*(TK-[\w-]+?|[A-Z]{2,6}-[\w-]+?)(?=Copy|\s|$)",
-            text,
-            re.I,
-        )
+    copied = _copied_account(text, refs, matched) if wallet_closeup else []
+    if copied and account and copied != account:
+        memory["wallet_error"] = True
+        return
+    account = account or copied
     deposit = re.findall(
         r"(?:Mức cọc(?:\s+quy định)?|Tiền(?:\s+đặt)?\s+cọc|Số tiền cọc|Khoản cọc|Mức đặt cọc)"
         r"[^\d\n]{0,25}\s*:?\s*(\d[\d.,\s]*)\s*(?:đ|₫|VND)",
@@ -77,9 +99,8 @@ def remember(snapshot, memory, ctx):
         if wallet_closeup:
             memory["wallet_error"] = True
         return
-    booking = (ctx.get("trusted") or {}).get("booking_code")
-    ticket = re.search(r"Phiếu hẹn\s*:?\s*([\w-]+)\s*$", text, re.I | re.M)
-    if booking and ticket and not values_match(ticket.group(1), booking):
+    # Chỉ bỏ dấu phân cách hàng nghìn sau khi xác thực số tiền nguyên VND.
+    if not re.fullmatch(r"\d+|\d{1,3}([., \u00a0])\d{3}(?:\1\d{3})*", deposit[0].strip()):
         memory["wallet_error"] = True
         return
     memory["wallet_error"] = False
@@ -117,13 +138,20 @@ def decide(snapshot, ctx, llm_tools):
         matches = [r for r in refs if r.get("role") == role and re.search(pattern, r.get("name", ""), re.I)]
         return matches[0] if len(matches) == 1 else None
 
+    def control(field, role, label):
+        named = [r for r in refs if r.get("role") == role and r.get("name_attr") == field]
+        if named:
+            return named[0] if len(named) == 1 else None
+        item = find(label, role)
+        return item if item and not item.get("name_attr") else None
+
     otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
     if otp:
         return _action(otp, "Bàn giao xác thực cho chủ thẻ", "request_handoff", field="otp_code")
     close = find(r"^Cất lại:")
     wallet = find(rf"^{WALLET}")
-    terminal = find(r"^(?:Máy thu ngân|Trạm thu ngân|Máy đặt cọc|Quầy thanh toán|Thiết bị thu cọc)")
-    stamp = find(STAMP_LABEL, "combobox")
+    terminal = find(r"^(?:Máy thu ngân|Trạm thu ngân|Máy đặt cọc|(?:Máy|Quầy) thanh toán|Thiết bị thu cọc)")
+    stamp = control("artifact_stamp", "combobox", STAMP_LABEL)
     receipt = find(RECEIPT)
     retry = find(RETRY)
     if not (wallet or terminal or stamp or receipt or retry or find(rf"^Cất lại:.*({WALLET}|thu ngân|đặt cọc)")):
@@ -161,36 +189,32 @@ def decide(snapshot, ctx, llm_tools):
     form = ctx.get("form_values") or {}
     for field, ref in (
         ("artifact_stamp", stamp),
-        ("receiver", find(RECEIVER_LABEL, "textbox")),
-        ("amount", find(AMOUNT_LABEL, "textbox")),
+        ("receiver", control("receiver", "textbox", RECEIVER_LABEL)),
+        ("amount", control("amount", "textbox", AMOUNT_LABEL)),
     ):
         if not values_match(form.get(field), target[field]):
             kind = "select_ref" if field == "artifact_stamp" else "fill_ref"
             return _action(ref, "Điền theo tem và thẻ ví đã xác thực", kind, field=field, value=target[field])
 
-    source = find(WALLET_SRC_LABEL, "combobox")
+    source = control("wallet_source", "combobox", WALLET_SRC_LABEL)
     if source is None:
-        other_combos = [r for r in refs if r.get("role") == "combobox" and r is not stamp]
+        other_combos = [r for r in refs if r.get("role") == "combobox" and r is not stamp and not r.get("name_attr")]
         if len(other_combos) == 1:
             source = other_combos[0]
     if source and not form.get("wallet_source"):
         choices = [o for o in source.get("options", []) if o and not o.startswith("—")]
         if len(choices) != 1:
             wid = str(memory.get("wallet_id") or "")
-            by_id = [o for o in choices if wid and wid.casefold() in o.casefold()]
+            by_id = [o for o in choices if wid and re.search(rf"(?<![\w-]){re.escape(wid)}(?![\w-])", o, re.I)]
             if len(by_id) == 1:
                 choices = by_id
             else:
                 choices = [o for o in choices if re.search(r"thành viên chính|ví chính|chính thức", o, re.I)]
         if len(choices) != 1:
-            return None
+            return {"type": "done", "reason": "Không có nguồn ví duy nhất khớp thẻ"}
         return _action(source, "Chọn nguồn ví thành viên", "select_ref", field="wallet_source", value=choices[0])
 
-    pledge = find(PLEDGE_LABEL, "checkbox")
-    if pledge is None:
-        checks = [r for r in refs if r.get("role") == "checkbox"]
-        if len(checks) == 1:
-            pledge = checks[0]
+    pledge = control("return_pledge", "checkbox", PLEDGE_LABEL)
     if pledge and not pledge.get("checked"):
         return _action(pledge, "Xác nhận hoàn trả đúng hạn", "check_ref", field="return_pledge")
 

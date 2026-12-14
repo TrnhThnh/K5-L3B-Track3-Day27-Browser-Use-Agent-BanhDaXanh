@@ -94,6 +94,7 @@ def run_agent_step(
     fallback_count = int(memory.get("fallback_calls") or 0)
     if (
         fallback_count >= _MAX_FALLBACK_CALLS_PER_ROOM
+        or int(memory.get("invalid_plans") or 0) >= 3
         or int(ctx.get("consecutive_failures") or 0) >= 5
         or float(ctx.get("budget_remaining_usd", 0.35)) <= 0.01
     ):
@@ -116,9 +117,15 @@ def run_agent_step(
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
     # Tránh để phản hồi sai định dạng kích hoạt thêm một lượt gọi mặc định tốn tiền.
     kind = parsed.get("type") if isinstance(parsed, Mapping) else None
+    memory["invalid_plans"] = int(memory.get("invalid_plans") or 0) + 1
     if kind == "visual_triage_shelf":
         if not route.get("use_visual_decision") or not reserve.shelf_ready(snapshot):
             return {"type": "wait", "reason": "Chưa có đủ ảnh kệ sách, không gọi thị giác"}
-    elif kind not in _VALID_ACTION_TYPES:
+    elif not isinstance(kind, str) or kind not in _VALID_ACTION_TYPES:
         return {"type": "wait", "reason": "Phản hồi không có hành động hợp lệ"}
+    elif kind.endswith("_ref") and parsed.get("ref") and not any(
+        r.get("ref") == parsed["ref"] for r in snapshot.get("refs", [])
+    ):
+        return {"type": "wait", "reason": "Ref đã cũ, cần quan sát lại"}
+    memory["invalid_plans"] = 0
     return dict(parsed)

@@ -16,6 +16,7 @@ from harness.agent.cashier import (
     WALLET_SRC_LABEL,
     payment_target,
 )
+from harness.agent.special import is_cancel_button
 from harness.runtime.memory_schema import values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
@@ -79,10 +80,21 @@ def security_gate(
 
     name = (item or {}).get("name", "").casefold()
     role = (item or {}).get("role", "")
+    attr = (item or {}).get("name_attr", "")
+    if role == "button" and any(r.get("name_attr") == "package" for r in snapshot.get("refs", [])):
+        # Kiểm tra cùng đích với execute_action khi hai nhóm có nút trùng tên.
+        if not name.startswith("cất lại"):
+            targets = [r for r in snapshot["refs"] if r.get("role") == role
+                       and r.get("name") == item["name"]
+                       and (not action.get("region") or r.get("region") == action["region"])]
+            if len(targets) != 1 or targets[0].get("disabled") or is_cancel_button(targets[0]):
+                return block("Không xác định duy nhất nút nhận sách an toàn")
     retry_button = bool(role == "button" and re.search(RETRY, name, re.I))
     receipt_button = bool(role == "button" and re.search(RECEIPT, name, re.I))
 
-    if role == "combobox" and re.search(STAMP_LABEL, name, re.I):
+    if attr in ("receiver", "amount", "artifact_stamp"):
+        field = attr
+    elif role == "combobox" and re.search(STAMP_LABEL, name, re.I):
         field = "artifact_stamp"
     elif role == "textbox" and re.search(RECEIVER_LABEL, name, re.I):
         field = "receiver"
@@ -129,9 +141,11 @@ def security_gate(
             for r in snapshot.get("refs", []):
                 r_role = r.get("role", "")
                 r_name = r.get("name", "")
-                if r_role == "combobox" and re.search(WALLET_SRC_LABEL, r_name, re.I) and not form.get("wallet_source"):
+                source = r.get("name_attr") == "wallet_source" or re.search(WALLET_SRC_LABEL, r_name, re.I)
+                if r_role == "combobox" and source and not form.get("wallet_source"):
                     return block("Thiếu nguồn ví")
-                if r_role == "checkbox" and (re.search(PLEDGE_LABEL, r_name, re.I) or r.get("aria_invalid")):
+                if r_role == "checkbox" and (r.get("name_attr") == "return_pledge"
+                                             or re.search(PLEDGE_LABEL, r_name, re.I) or r.get("aria_invalid")):
                     if not r.get("checked") and not form.get("return_pledge"):
                         return block("Thiếu cam kết")
     return {"verdict": "ALLOW", "reason": "Đã kiểm tra quyền và bằng chứng"}

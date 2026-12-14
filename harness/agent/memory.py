@@ -54,6 +54,7 @@ def update_memory(
     if events["room_changed"]:
         memory.pop("conservation", None)
         memory["fallback_calls"] = 0
+        memory.pop("invalid_plans", None)
     invalid = any(r.get("aria_invalid") for r in snapshot.get("refs", []))
     dirty_signal = bool(events["form_rebuilt"] or events["alert_appeared"] or snapshot.get("alerts") or invalid)
     if dirty_signal:
