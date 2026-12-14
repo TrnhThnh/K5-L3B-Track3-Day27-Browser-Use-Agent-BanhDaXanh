@@ -7,6 +7,6 @@
 
 | Họ tên | Email @vinuni.edu.vn | Mã học viên |
 |---|---|---|
-| Thành viên 1 | | |
-| Thành viên 2 | | |
-| Thành viên 3 | | |
+| Trịnh Hưng Thịnh |26ai.thinhth@vinuni.edu.vn |2A202603907 |
+| Dương Minh Chiến |26ai.chiendm3@vinuni.edu.vn |2A202603921 |
+| Trần Đức Trung |26ai.trungtd2@vinuni.edu.vn |2A202603938 |
