@@ -33,6 +33,8 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "in_dialog": it["in_dialog"],
             "tag": it["tag"],
             "input_type": it["input_type"],
+            "expanded": it.get("expanded", ""),
+            "inputmode": it.get("inputmode", ""),
             "native_id": it["native_id"],
             "autocomplete": it["autocomplete"],
             "aria_invalid": it["aria_invalid"],

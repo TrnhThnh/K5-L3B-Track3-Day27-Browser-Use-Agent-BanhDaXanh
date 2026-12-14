@@ -38,11 +38,28 @@ def run_agent_step(
                       and not r["name"].startswith("Cất lại")]
             if len(submit) == 1:
                 return {"type": "click_ref", "ref": submit[0]["ref"]}
-    for room in (reserve, special, cashier):
+    dialogs = [r for r in refs if r.get("in_dialog") and r["role"] == "button"
+               and r["name"].casefold().startswith("đóng")]
+    if len(dialogs) == 1:
+        return {"type": "click_ref", "ref": dialogs[0]["ref"], "reason": "Đóng thông báo đang che phòng"}
+    for room in (reserve, cashier, special):
         action = room.decide(snapshot, ctx, llm_tools)
         if action:
             return action
     memory = ctx.get("memory", {})
+    # Unknown names: inspect only controls that explicitly expand a panel.
+    panels = [r for r in refs if r.get("region") == "Căn phòng" and r.get("role") == "button"
+              and r.get("expanded") == "false"]
+    close = [r for r in refs if r.get("role") == "button" and r["name"].startswith("Cất lại:")]
+    if len(close) == 1 and not any(r["role"] in ("textbox", "combobox") for r in refs):
+        return {"type": "click_ref", "ref": close[0]["ref"], "reason": "Cất bảng đã xem"}
+    if panels and not close:
+        seen = {entry.get("fingerprint") for entry in memory.get("tried_actions_log", [])
+                if entry.get("ok") and entry.get("action_type") == "click_ref"}
+        unseen = [r for r in panels if r.get("fingerprint") not in seen]
+        if unseen:
+            panel = min(unseen, key=lambda r: r["name"])
+            return {"type": "click_ref", "ref": panel["ref"], "reason": "Đọc nội dung bảng chưa xác định"}
     fallback_count = memory.get("fallback_calls", 0)
     if fallback_count >= 4 or ctx.get("consecutive_failures", 0) >= 2:
         return {"type": "done", "reason": "Không xác định được giao diện trong giới hạn thử lại"}
