@@ -3,13 +3,28 @@ from __future__ import annotations
 
 import re
 
-from harness.agent.reserve import shelf_ready
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
 _MUC_LUC_RE = re.compile(r"ngăn thẻ|hộc thẻ|kh(?:óa|oá) đồng|tờ dặn|mở chốt|bánh số|giá trưng bày", re.I)
 _THU_NGAN_RE = re.compile(r"khay ví|thẻ ví|thu ngân|thanh toán|đặt cọc|nộp cọc|biên lai|sổ giao dịch|otp", re.I)
 _TIEN_SANH_RE = re.compile(r"kiểm thẻ|mật khẩu|đăng nhập|check-?in", re.I)
+
+
+def shelf_positions(snapshot, *, aliases=False):
+    """Các vị trí ảnh mà công cụ thị giác đọc được ở bước hiện tại."""
+    pattern = (r"(?:vị trí|ô(?: số)?|ấn bản số|cuốn số|vật phẩm số|sách số)\s*[:#]?\s*([1-6])$"
+               if aliases else r"vị trí (\d)$")
+    return sorted(
+        int(match[1])
+        for r in snapshot.get("refs", [])
+        if r.get("role") == "img"
+        and (match := re.search(pattern, r.get("name", ""), re.I))
+    )
+
+
+def shelf_ready(snapshot):
+    return shelf_positions(snapshot) == [1, 2, 3, 4, 5, 6]
 
 
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:

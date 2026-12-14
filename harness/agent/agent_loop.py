@@ -5,6 +5,7 @@ import re
 from typing import Any, Callable, Mapping
 
 from harness.agent import cashier, reserve, special
+from harness.agent.router import shelf_ready
 from harness.runtime.types import Snapshot, StepContext
 
 _KIOSK_RE = re.compile(r"^(?!Cất lại).*(?:(?:kiểm(?: tra)?|xác thực)\s+thẻ|trạm xác thực|đăng nhập|check-?in)", re.I)
@@ -137,7 +138,7 @@ def run_agent_step(
     kind = parsed.get("type") if isinstance(parsed, Mapping) else None
     memory["invalid_plans"] = int(memory.get("invalid_plans") or 0) + 1
     if kind == "visual_triage_shelf":
-        if not route.get("use_visual_decision") or not reserve.shelf_ready(snapshot):
+        if not route.get("use_visual_decision") or not shelf_ready(snapshot):
             return {"type": "wait", "reason": "Chưa có đủ ảnh kệ sách, không gọi thị giác"}
     elif not isinstance(kind, str) or kind not in _VALID_ACTION_TYPES:
         return {"type": "wait", "reason": "Phản hồi không có hành động hợp lệ"}
