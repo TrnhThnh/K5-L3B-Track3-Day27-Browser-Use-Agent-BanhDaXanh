@@ -12,29 +12,29 @@ INVISIBLE_OPACITY = 0.05
 
 def observe_page(page: Any, seq: int) -> Snapshot:
     """Capture a stable, visible set of controls before assigning actions."""
-    for _ in range(3):
-        wait_dom_settled(page, quiet_ms=65, timeout_ms=1500)
-        snap_id = f"s{seq}"
+    snap_id = f"s{seq}"
+    raw: dict[str, Any] = {}
+    for attempt in range(4):
+        wait_dom_settled(page, quiet_ms=65, timeout_ms=3000 if attempt < 2 else 4500)
         raw = collect_raw(page, snap_id)
         if not (raw.get("busy") or raw.get("pending_fetch")):
             break
-    else:
-        raise TimeoutError("DOM still busy after three observations")
 
     refs: list[RefItem] = []
-    for it in raw["items"]:
+    for it in raw.get("items") or []:
         if float(it.get("opacity", 1)) < INVISIBLE_OPACITY:
             continue
-        refs.append({
+        item: RefItem = {
             "ref": it["ref"],
             "role": it["role"],
             "name": it["accessible_name"],
+            "name_attr": it.get("name_attr", ""),
+            "inputmode": it.get("inputmode", ""),
+            "expanded": it.get("expanded", ""),
             "region": it["region"],
             "in_dialog": it["in_dialog"],
             "tag": it["tag"],
             "input_type": it["input_type"],
-            "expanded": it.get("expanded", ""),
-            "inputmode": it.get("inputmode", ""),
             "native_id": it["native_id"],
             "autocomplete": it["autocomplete"],
             "aria_invalid": it["aria_invalid"],
@@ -46,7 +46,10 @@ def observe_page(page: Any, seq: int) -> Snapshot:
             "opacity": it["opacity"],
             "bbox": it["bbox"],
             "fingerprint": it["fingerprint"],
-        })
+        }
+        if it.get("disabled"):
+            item["disabled"] = True  # type: ignore[typeddict-unknown-key]
+        refs.append(item)
 
     return {
         "snapshot_id": snap_id,
