@@ -18,19 +18,19 @@ def remember(snapshot, memory, ctx):
     step = (ctx or {}).get("step_index", 0)
     names = [r.get("name", "") for r in _buttons(snapshot)]
     close = next((n for n in names if n.startswith("Cất lại:")), "")
-    if re.search(r"tờ dặn|lời nhắn|phiếu nhờ", close, re.I):
+    if re.search(r"tờ dặn|lời nhắn|phiếu nhờ|phiếu yêu cầu|mảnh giấy|giấy nhắn|tờ nhắn", close, re.I):
         request = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^:\n]*:\s*([^\n]+)", text, re.I)
         if not request:
             request = re.search(r":\s*\n\s*([^\n]+)", text)
         if request:
             memory["reserve_request"] = request[1].strip()
     digit = re.search(r"Ngăn kệ số\s*:\s*(\d)\b", text, re.I)
-    if digit and re.search("ngăn thẻ", close, re.I):
+    if digit and re.search("ngăn|hộc", close, re.I):
         memory["reserve_digit"] = digit[1]
 
     hypotheses = memory.setdefault("unverified_hypotheses", [])
     stamp = re.search(r"\bLC-\d{2}\b", text)
-    if stamp and re.search("cận cảnh", close, re.I) and isinstance(hypotheses, list):
+    if stamp and re.search("cận cảnh|gáy sách|ấn bản trên giá", close, re.I) and isinstance(hypotheses, list):
         hypotheses[:] = [h for h in hypotheses if not isinstance(h, dict) or h.get("key") != "reserve_stamp"]
         hypotheses.append({
             "key": "reserve_stamp", "value": stamp[0], "status": "unverified",
@@ -72,9 +72,9 @@ def decide(snapshot, ctx, llm_tools):
                     "reason": target["name"]}
         return {"type": "wait", "reason": "Chờ nút duy nhất xuất hiện"}
 
-    slip = find(r"^(Tờ dặn|Lời nhắn|Phiếu nhờ)")
-    drawer = find(r"^Ngăn thẻ")
-    lock = find(r"^Hộp kh(?:óa|oá)")
+    slip = find(r"^(Tờ dặn|Lời nhắn|Phiếu nhờ|Phiếu yêu cầu|Mảnh giấy|Giấy nhắn|Tờ nhắn)")
+    drawer = find(r"^(?:Ngăn thẻ|Ngăn kéo|Hộc thẻ|Hộc kéo)")
+    lock = find(r"^(?:Hộp|Ổ|Rương|Két).*kh(?:óa|oá)")
     close = find(r"^Cất lại:")
     if not (slip or drawer or lock or find(r"^Mở chốt") or
             find(r"^Cất lại: (Cận cảnh ấn bản|Tờ dặn|Ngăn thẻ)")):
@@ -93,15 +93,15 @@ def decide(snapshot, ctx, llm_tools):
     if close:
         return click(find(r"^Kéo ngăn thẻ") or close)
     if not request:
-        return click(slip)
+        return click(slip) if slip else None
     if not digit:
-        return click(drawer)
+        return click(drawer) if drawer else None
     if stamp:
         return click(lock)
     images = [r for r in snapshot.get("refs", []) if r.get("role") == "img"
               and re.search(r"vị trí \d$", r.get("name", ""))]
     if not images:
-        return click(find(r"^Đèn"))
+        return click(find(r"^(?:Đèn|Bật đèn|Công tắc)"))
     # Chỉ lấy kết quả ở khối công cụ do runtime tạo, không đọc từ nội dung trang.
     prompt = ctx.get("compressed_prompt", "")
     raw = prompt.partition("<route_and_tools>")[2].partition("</route_and_tools>")[0]
