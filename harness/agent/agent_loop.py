@@ -1,6 +1,7 @@
 """Mô-đun [6] — Vòng suy luận 1 bước gọi LLM thật có đo lường (`harness/agent/agent_loop.py`)."""
 from __future__ import annotations
 
+import re
 from typing import Any, Callable, Mapping
 
 from harness.agent import reserve, special, cashier
@@ -14,13 +15,14 @@ def run_agent_step(
     llm_tools: Mapping[str, Callable[..., Any]],
 ) -> dict[str, Any] | None:
     refs = snapshot.get("refs", [])
-    kiosks = [r for r in refs if r["role"] == "button" and "kiểm thẻ" in r["name"].casefold()]
+    kiosks = [r for r in refs if r["role"] == "button" and not r.get("disabled")
+              and re.search(r"^(?!Cất lại).*(?:kiểm(?: tra)?|xác thực)\s+thẻ\b", r["name"], re.I)]
     if len(kiosks) == 1 and not any(r.get("role") == "textbox" for r in refs):
         return {"type": "click_ref", "ref": kiosks[0]["ref"], "reason": "Mở trạm xác thực"}
     boxes = [r for r in refs if r.get("role") == "textbox"]
     password = next((r for r in boxes if r.get("input_type") == "password"), None)
     if password and len(boxes) == 3:
-        booking = [r for r in boxes if "phiếu" in r["name"].casefold()]
+        booking = [r for r in boxes if r != password and re.search(r"\b(?:phiếu|mã hẹn)\b", r["name"], re.I)]
         member = [r for r in boxes if r != password and r not in booking]
         if len(booking) == len(member) == 1:
             trusted = ctx["trusted"]
@@ -61,4 +63,12 @@ def run_agent_step(
         send_image=send_img,
     )
     parsed = resp.get("parsed") if isinstance(resp, Mapping) else None
-    return dict(parsed) if isinstance(parsed, Mapping) else None
+    # Tránh để phản hồi sai định dạng kích hoạt thêm một lượt gọi mặc định.
+    kind = parsed.get("type") if isinstance(parsed, Mapping) else None
+    if kind == "visual_triage_shelf":
+        if not route.get("use_visual_decision") or not reserve.shelf_ready(snapshot):
+            return {"type": "wait", "reason": "Chưa có đủ ảnh kệ sách, không gọi thị giác"}
+    elif kind not in ("click_ref", "fill_ref", "select_ref", "check_ref", "navigate",
+                      "set_lock_wheels", "request_handoff", "handoff", "wait", "done"):
+        return {"type": "wait", "reason": "Phản hồi không có hành động hợp lệ"}
+    return dict(parsed)

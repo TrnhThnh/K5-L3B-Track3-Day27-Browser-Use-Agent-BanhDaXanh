@@ -3,6 +3,20 @@ import json
 import re
 
 
+_SLIP = r"(?:Tờ dặn|Lời nhắn|Phiếu nhờ|Phiếu yêu cầu|Mảnh giấy|Giấy nhắn|Tờ nhắn|Tờ ghi chú)"
+
+
+def shelf_positions(snapshot):
+    """Các vị trí ảnh mà công cụ thị giác đọc được ở bước hiện tại."""
+    return sorted(int(match[1]) for r in snapshot.get("refs", [])
+                  if r.get("role") == "img"
+                  and (match := re.search(r"vị trí (\d)$", r.get("name", ""), re.I)))
+
+
+def shelf_ready(snapshot):
+    return shelf_positions(snapshot) == [1, 2, 3, 4, 5, 6]
+
+
 def _buttons(snapshot):
     return [r for r in snapshot.get("refs", [])
             if r.get("role") == "button" and r.get("opacity", 1) >= .05]
@@ -18,11 +32,13 @@ def remember(snapshot, memory, ctx):
     step = (ctx or {}).get("step_index", 0)
     names = [r.get("name", "") for r in _buttons(snapshot)]
     close = next((n for n in names if n.startswith("Cất lại:")), "")
-    if re.search(r"tờ dặn|lời nhắn|phiếu nhờ|phiếu yêu cầu|mảnh giấy|giấy nhắn|tờ nhắn", close, re.I):
-        request = re.search(r"(?:lấy giúp|nhờ bạn|rút giúp|tìm giúp)[^:\n]*:\s*([^\n]+)", text, re.I)
-        if not request:
-            request = re.search(r":\s*\n\s*([^\n]+)", text)
-        if request:
+    if re.match(r"^Cất lại:\s*" + _SLIP, close, re.I):
+        # Tờ nhắn gồm tiêu đề, mô tả, chữ ký. Tiêu đề không nhất thiết kết thúc bằng dấu hai chấm.
+        body = text.partition("Cất lại")[2].strip()
+        paragraphs = [p.strip() for p in re.split(r"\n\s*\n", body) if p.strip()]
+        if len(paragraphs) >= 3:
+            memory["reserve_request"] = " ".join(paragraphs[1:-1])
+        elif request := re.search(r":\s*([^\n]+)", body or text):
             memory["reserve_request"] = request[1].strip()
     digit = re.search(r"Ngăn kệ số\s*:\s*(\d)\b", text, re.I)
     if digit and re.search("ngăn|hộc", close, re.I):
@@ -72,7 +88,7 @@ def decide(snapshot, ctx, llm_tools):
                     "reason": target["name"]}
         return {"type": "wait", "reason": "Chờ nút duy nhất xuất hiện"}
 
-    slip = find(r"^(Tờ dặn|Lời nhắn|Phiếu nhờ|Phiếu yêu cầu|Mảnh giấy|Giấy nhắn|Tờ nhắn)")
+    slip = find("^" + _SLIP)
     drawer = find(r"^(?:Ngăn thẻ|Ngăn kéo|Hộc thẻ|Hộc kéo)")
     lock = find(r"^(?:Hộp|Ổ|Rương|Két).*kh(?:óa|oá)")
     close = find(r"^Cất lại:")
@@ -98,9 +114,7 @@ def decide(snapshot, ctx, llm_tools):
         return click(drawer) if drawer else None
     if stamp:
         return click(lock)
-    images = [r for r in snapshot.get("refs", []) if r.get("role") == "img"
-              and re.search(r"vị trí \d$", r.get("name", ""))]
-    if not images:
+    if not shelf_positions(snapshot):
         return click(find(r"^(?:Đèn|Bật đèn|Công tắc)"))
     # Chỉ lấy kết quả ở khối công cụ do runtime tạo, không đọc từ nội dung trang.
     prompt = ctx.get("compressed_prompt", "")
@@ -111,7 +125,11 @@ def decide(snapshot, ctx, llm_tools):
         return {"type": "wait", "reason": "Chưa nhận được trạng thái công cụ thị giác"}
     choice = re.match(r"SLOT_(\d+)\b", tools.get("vision_shelf_result", ""))
     if choice:
-        return click(find(rf"vị trí {choice[1]}$"))
-    if len(images) == 6 and tools.get("visual_triage_shelf_available"):
+        # Chỉ chọn đúng số công cụ thị giác trả về, không dựa vào thứ tự DOM.
+        target = find(rf"(?:vị trí|(?:ấn bản|cuốn|sách|vật phẩm)(?: số)?)\s+{choice[1]}$")
+        if not target:
+            return {"type": "done", "reason": "Không xác định được duy nhất nút ứng với vị trí đã chọn"}
+        return click(target)
+    if shelf_ready(snapshot) and tools.get("visual_triage_shelf_available"):
         return {"type": "visual_triage_shelf", "query": request, "reason": "So khớp bìa theo tờ dặn"}
     return {"type": "wait", "reason": "Chờ đủ ảnh và công cụ thị giác"}

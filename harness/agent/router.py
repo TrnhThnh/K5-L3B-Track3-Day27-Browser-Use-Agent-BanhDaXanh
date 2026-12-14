@@ -1,6 +1,7 @@
 """Mô-đun [4] — Định tuyến 5 model Gemini, cắt khối `SKILL.md` & bật thị giác kệ ảnh (`harness/agent/router.py`)."""
 from __future__ import annotations
 
+from harness.agent.reserve import shelf_ready
 from harness.runtime.models_catalog import cheapest_chat_model
 from harness.runtime.types import ModelRoute, Snapshot, StepContext
 
@@ -8,7 +9,7 @@ from harness.runtime.types import ModelRoute, Snapshot, StepContext
 def select_model(snapshot: Snapshot, ctx: StepContext) -> ModelRoute:
     refs = snapshot.get("refs", [])
     names = " ".join(r.get("name", "") for r in refs).casefold()
-    shelf = sum(r.get("role") == "img" for r in refs) >= 4
+    shelf = shelf_ready(snapshot)
     if shelf or "ngăn thẻ" in names or "khóa đồng" in names:
         context = "muc_luc"
     elif "khay ví" in names or "thanh toán" in names or "otp" in names:

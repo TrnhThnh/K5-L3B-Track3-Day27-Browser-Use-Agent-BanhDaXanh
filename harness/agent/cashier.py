@@ -5,9 +5,10 @@ import re
 from harness.runtime.memory_schema import values_match
 
 
-WALLET = r"(?:khay ví|thẻ ví|ví thành viên|ví hội viên|khay thẻ)"
-RECEIPT = r"đã có biên lai|đã thanh toán|tiếp tục xác thực|đã ghi nhận.*xác thực"
-RETRY = r"thử thanh toán lại|gửi lại lệnh|thử lại giao dịch|thanh toán lại"
+WALLET = r"(?:khay ví|thẻ ví|ví (?:thành viên|hội viên|bạn đọc|độc giả|đọc giả)|khay thẻ)"
+RECEIVER = r"(?:tài khoản (?:nhận|thụ hưởng)|tk nhận|nơi nhận tiền)"
+RECEIPT = r"đã có biên lai|đã thanh toán|tiếp tục xác thực|đã ghi nhận.*xác thực|(?:xác thực|otp) theo biên lai"
+RETRY = r"thử thanh toán lại|gửi lại lệnh|thử lại giao dịch|thanh toán lại|chưa gửi được.*thực hiện lại"
 KEYS = {"artifact_stamp": ("selected_stamp", "artifact_stamp", "stamp"), "receiver": ("wallet_receiver", "receiver"), "amount": ("deposit_amount", "amount")}
 
 
@@ -28,9 +29,11 @@ def remember(snapshot, memory, ctx):
     refs = snapshot.get("refs") or []
     if not any(re.search(rf"^Cất lại:.*{WALLET}", r.get("name", ""), re.I) for r in refs):
         return
-    # innerText có thể ghép chữ Copy của nút liền sau tài khoản.
+    # Đọc nguyên mã sau nhãn nhận cọc, giữ số 0 đầu và loại chữ Copy dính vào mã.
     account = re.findall(
-        r"(?:Tài khoản nhận|TK nhận|Tài khoản thụ hưởng)[^:\n]*?\s*:?\s*(TK-[\w-]+?)(?=Copy|\s|$)", text, re.I
+        rf"^[ \t]*(?:số )?{RECEIVER}\b[^:\n]*(?::[ \t]*\n?|\n)[ \t]*"
+        r"(TK-[\w-]+?|(?=[\w-]*\d)[\w-]+?)(?:[ \t]*Copy)?[ \t]*$",
+        text, re.I | re.M,
     )
     deposit = re.findall(r"Mức cọc quy định\s*:?\s*(\d[\d.,\s]*)\s*(?:đ|₫|VND)", text, re.I)
     if len(account) != 1 or len(deposit) != 1:
@@ -89,6 +92,8 @@ def decide(snapshot, ctx, llm_tools):
     decision = ctx.get("last_submit_decision")
     if decision == "ABORT_ERROR":
         return {"type": "done", "reason": "Không thể đối soát an toàn"}
+    if receipt and retry and receipt["ref"] == retry["ref"]:
+        return {"type": "done", "reason": "Không phân biệt được biên lai và lệnh gửi lại"}
     if receipt or retry:
         if decision == "PROCEED_TO_OTP":
             return _action(receipt, "Đã đối soát một biên lai PAID")
@@ -108,12 +113,12 @@ def decide(snapshot, ctx, llm_tools):
 
     # Runtime xóa form_values sau submit. Điền lại cả các trường cũ khi form dựng lại.
     form = ctx.get("form_values") or {}
-    for field, ref in (("artifact_stamp", stamp), ("receiver", find("tài khoản nhận|tài khoản thụ hưởng|TK nhận", "textbox")),
+    for field, ref in (("artifact_stamp", stamp), ("receiver", find(RECEIVER, "textbox")),
                        ("amount", find("số tiền|mức cọc|khoản cọc", "textbox"))):
         if not values_match(form.get(field), target[field]):
             kind = "select_ref" if field == "artifact_stamp" else "fill_ref"
             return _action(ref, "Điền theo tem và thẻ ví đã xác thực", kind, field=field, value=target[field])
-    source = find("Nguồn ví", "combobox")
+    source = find(r"nguồn ví|chọn ví|ví thanh toán", "combobox")
     if source and not form.get("wallet_source"):
         choices = [o for o in source.get("options", []) if o and not o.startswith("—")]
         if len(choices) != 1:
@@ -121,7 +126,8 @@ def decide(snapshot, ctx, llm_tools):
         if len(choices) != 1:
             return {"type": "done", "reason": "Không rõ nguồn ví được ủy quyền"}
         return _action(source, "Chọn nguồn ví thành viên", "select_ref", field="wallet_source", value=choices[0])
-    pledge = find("Cam kết", "checkbox")
+    pledge = find(r"cam kết|(?:hoàn trả|trả sách) đúng hạn", "checkbox")
     if pledge and not pledge.get("checked"):
         return _action(pledge, "Xác nhận hoàn trả đúng hạn", "check_ref", field="return_pledge")
-    return _action(find("^(?:thanh toán|nộp cọc|gửi lệnh cọc|xác nhận đặt cọc)"), "Gửi biểu mẫu đã kiểm tra", field="pay")
+    pay = find(r"^(?:thanh toán|nộp cọc|gửi lệnh cọc|xác nhận đặt cọc|đặt cọc(?: ngay)?$)")
+    return _action(pay, "Gửi biểu mẫu đã kiểm tra", field="pay")
