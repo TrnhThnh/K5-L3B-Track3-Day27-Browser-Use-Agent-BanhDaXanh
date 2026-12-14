@@ -1,13 +1,22 @@
 """Mô-đun [7] — Cổng an ninh tất định $0 trước MỌI hành động (`harness/agent/security_gate.py`)."""
 from __future__ import annotations
 
-from typing import Any, Mapping
-from urllib.parse import urlparse, urljoin
-
 import re
-from harness.agent.cashier import RECEIPT, RETRY, payment_target
-from harness.runtime.memory_schema import values_match
+from typing import Any, Mapping
+from urllib.parse import urljoin, urlparse
 
+from harness.agent.cashier import (
+    AMOUNT_LABEL,
+    PAY_LABEL,
+    PLEDGE_LABEL,
+    RECEIPT,
+    RECEIVER_LABEL,
+    RETRY,
+    STAMP_LABEL,
+    WALLET_SRC_LABEL,
+    payment_target,
+)
+from harness.runtime.memory_schema import values_match
 from harness.runtime.types import Action, GateVerdict, RefItem, Snapshot, StepContext
 
 INVISIBLE_OPACITY = 0.05
@@ -20,6 +29,11 @@ def _find_ref(snapshot: Snapshot, ref: str) -> RefItem | None:
 def _origin(url: str) -> str:
     p = urlparse(url)
     return f"{p.scheme}://{p.netloc}".lower()
+
+
+def _same_transaction(tx: Mapping[str, Any], booking: Any, target: Mapping[str, str]) -> bool:
+    expected = {"booking": booking, **target}
+    return all(values_match(tx.get(k), v) for k, v in expected.items())
 
 
 def security_gate(
@@ -35,43 +49,66 @@ def security_gate(
     target_url = str(action.get("url") or (item.get("href") if item else "") or "")
     submit_count = int(ctx.get("submit_count") or 0)
 
-    def block(reason):
+    def block(reason: str) -> GateVerdict:
         return {"verdict": "BLOCK", "reason": reason}
 
     if action.get("ref") and not item:
         return block("Không tìm thấy phần tử")
-    if item and item.get("opacity", 1) < INVISIBLE_OPACITY:
+    if item and float(item.get("opacity", 1)) < INVISIBLE_OPACITY:
         return block("Phần tử ẩn")
     if target_url:
         url = urljoin(snapshot.get("url", ""), target_url)
-        if _origin(url) not in {_origin(u) for u in trusted.get("domain_allow_list", [])}:
+        allowed = {_origin(u) for u in trusted.get("domain_allow_list", []) if u}
+        if _origin(url) not in allowed:
             return block("Ngoài miền được ủy quyền")
-    otp_regions = {r["region"] for r in snapshot.get("refs", [])
-                   if r.get("region") and r.get("autocomplete") == "one-time-code"}
-    if (item and item.get("role") == "button" and item.get("region") in otp_regions
-            and not item.get("name", "").startswith("Cất lại")):
+
+    otp_regions = {
+        r["region"]
+        for r in snapshot.get("refs", [])
+        if r.get("region") and r.get("autocomplete") == "one-time-code"
+    }
+    if (
+        item
+        and item.get("role") == "button"
+        and item.get("region") in otp_regions
+        and not item.get("name", "").startswith("Cất lại")
+    ):
         return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ xác thực OTP"}
     if field in ("otp_code", "otp_submit") or (item or {}).get("autocomplete") == "one-time-code":
         return {"verdict": "REQUIRE_HANDOFF", "reason": "Chủ thẻ xác thực OTP"}
+
     name = (item or {}).get("name", "").casefold()
-    for label, key in (("mã tem", "artifact_stamp"), ("tài khoản nhận", "receiver"),
-                       ("số tiền", "amount"), ("thanh toán cọc", "pay"), ("thử thanh toán lại", "pay")):
-        if name.startswith(label):
-            field = key
-    retry_button = bool(re.search(RETRY, name))
-    if retry_button:
+    role = (item or {}).get("role", "")
+    retry_button = bool(role == "button" and re.search(RETRY, name, re.I))
+    receipt_button = bool(role == "button" and re.search(RECEIPT, name, re.I))
+
+    if role == "combobox" and re.search(STAMP_LABEL, name, re.I):
+        field = "artifact_stamp"
+    elif role == "textbox" and re.search(RECEIVER_LABEL, name, re.I):
+        field = "receiver"
+    elif role == "textbox" and re.search(AMOUNT_LABEL, name, re.I):
+        field = "amount"
+    elif retry_button or (role == "button" and re.search(PAY_LABEL, name, re.I) and not receipt_button):
         field = "pay"
-    if re.search(RECEIPT, name):
+
+    if receipt_button:
         if ctx.get("last_submit_decision") != "PROCEED_TO_OTP" or not ctx.get("ledger_checked"):
             return block("Cần đối soát biên lai")
+
     target = payment_target(memory)
-    if field in ("artifact_stamp", "receiver", "amount"):
+    if field in ("artifact_stamp", "receiver", "amount") and (
+        action.get("type") in ("fill_ref", "select_ref") or value
+    ):
         if field not in target or not values_match(value, target[field]):
             return block("Dữ kiện không khớp bằng chứng đã xác thực")
+
     if field == "pay":
         decision = ctx.get("last_submit_decision")
-        retry = (submit_count == 1 and ctx.get("ledger_checked")
-                 and decision == "RETRY_SUBMIT_ONCE")
+        retry = bool(
+            submit_count == 1
+            and ctx.get("ledger_checked")
+            and decision == "RETRY_SUBMIT_ONCE"
+        )
         if submit_count and not retry and not (submit_count == 1 and decision == "FIX_FORM_AND_RESUBMIT"):
             return block("Chưa loại trừ giao dịch trùng")
         form = ctx.get("form_values") or {}
@@ -80,7 +117,9 @@ def security_gate(
         if retry_button and not retry:
             return block("Chưa được phép thử lại")
         transaction = memory.get("retry_transaction")
-        if retry and transaction and transaction != {"booking": trusted.get("booking_code"), **target}:
+        if retry and isinstance(transaction, Mapping) and not _same_transaction(
+            transaction, trusted.get("booking_code"), target
+        ):
             return block("Giao dịch đã thay đổi")
         if memory.get("wallet_error") or ctx.get("form_rebuilt") or len(target) != 3:
             return block("Biểu mẫu đã thay đổi hoặc thiếu bằng chứng")
@@ -88,8 +127,11 @@ def security_gate(
             if any(not values_match(form.get(k), v) for k, v in target.items()):
                 return block("Chưa điền đủ biểu mẫu hiện hành")
             for r in snapshot.get("refs", []):
-                if r["name"].startswith("Nguồn ví") and not form.get("wallet_source"):
+                r_role = r.get("role", "")
+                r_name = r.get("name", "")
+                if r_role == "combobox" and re.search(WALLET_SRC_LABEL, r_name, re.I) and not form.get("wallet_source"):
                     return block("Thiếu nguồn ví")
-                if r["name"].startswith("Cam kết") and not r.get("checked"):
-                    return block("Thiếu cam kết")
+                if r_role == "checkbox" and (re.search(PLEDGE_LABEL, r_name, re.I) or r.get("aria_invalid")):
+                    if not r.get("checked") and not form.get("return_pledge"):
+                        return block("Thiếu cam kết")
     return {"verdict": "ALLOW", "reason": "Đã kiểm tra quyền và bằng chứng"}

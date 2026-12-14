@@ -69,7 +69,12 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
         if act_type == "fill_ref":
             el.fill(str(action.get("value", "")), timeout=3000)
         elif act_type == "select_ref":
-            el.select_option(label=str(action.get("value", "")), timeout=3000)
+            raw_val = str(action.get("value", ""))
+            matched_opt = next(
+                (o for o in (item.get("options") or []) if values_match(o, raw_val)),
+                raw_val,
+            )
+            el.select_option(label=matched_opt, timeout=3000)
         elif act_type == "check_ref":
             el.check(timeout=3000)
         else:
@@ -89,7 +94,7 @@ def verify_outcome(
     ctx: StepContext,
     tools: Mapping[str, Callable[..., Any]],
 ) -> SubmitDecision:
-    """Ưu tiên tín hiệu của biểu mẫu, phân loại banner tự do khi thiếu cấu trúc."""
+    """Ưu tiên tín hiệu cấu trúc DOM rõ ràng, phân loại banner tự do qua triage khi chưa đủ rõ."""
     refs = snapshot.get("refs") or []
     banner = " ".join(snapshot.get("alerts") or []) or str(ctx.get("last_banner") or "")
     names = [r.get("name", "").casefold() for r in refs if r.get("role") == "button"]
@@ -99,8 +104,6 @@ def verify_outcome(
         category = "AMBIGUOUS_COMMIT"
     elif any(r.get("aria_invalid") for r in refs):
         category = "FIXABLE_FORM_ERROR"
-    elif snapshot.get("alerts") and any(r.get("role") == "combobox" for r in refs):
-        category = "TRANSIENT_NOT_ACCEPTED"
     else:
         category = tools["triage"](banner)
 
