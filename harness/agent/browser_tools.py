@@ -17,12 +17,6 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     Kiểm nhanh riêng tệp này (Quick Unit Test):
       python -m pytest -q tests/public -k BrowserTools   # $0, kiểm STALE_REF & AMBIGUOUS_TARGET
 
-    Bản nền đang chạy (Naive Baseline):
-      Gọi thẳng `ref_handle(page, ref)` và `fill`/`select_option`/`check`/`click` mà KHÔNG kiểm tra
-      trùng `(role, name)` theo `<fieldset><legend>` (`AMBIGUOUS_TARGET`) và KHÔNG đối chiếu lại
-      `ref_state(page, ref)` (`STALE_REF`). Chạy được ở nút đơn giản nhưng dễ bấm nhầm nút trùng tên
-      hoặc thao tác trên phần tử đã rời DOM.
-
     Tiêu chí kiểm chứng (Verification Criteria):
       - Nếu `item` không có trong `snapshot["refs"]` -> trả `error_code="NOT_FOUND"`, `need_reobserve=True`.
       - Nếu có >= 2 phần tử cùng `(role, name)` trong `snapshot["refs"]`: bắt buộc lọc theo `action.get("region")`;
@@ -43,12 +37,24 @@ def execute_action(page: Any, snapshot: Snapshot, action: Action) -> ExecuteResu
     ref = str(action.get("ref") or "")
     item = _find_ref(snapshot, ref)
 
-    # [Bước TODO 8.1] — Kiểm `item is None` -> `NOT_FOUND`; kiểm trùng `(name, role)` -> lọc theo `region`
-    # hoặc trả `AMBIGUOUS_TARGET` (`need_reobserve=True`).
-    # [Bước TODO 8.2] — Gọi `st = ref_state(page, ref)`: nếu `!connected` hoặc lệch `fingerprint` -> trả `STALE_REF`.
-    _ = (item, ref_state)
+    if item is None:
+        return {"ok": False, "error_code": "NOT_FOUND", "need_reobserve": True,
+                "detail": "Không có ref trong lần quan sát hiện tại"}
 
-    el = ref_handle(page, ref)
+    # Hai nút Xác nhận có thể nằm trong hai nhóm với tác dụng trái ngược.
+    matches = [r for r in snapshot["refs"] if r["role"] == item["role"] and r["name"] == item["name"]]
+    region = action.get("region")
+    if len(matches) > 1 or region:
+        matches = [r for r in matches if region and r["region"] == region]
+        if len(matches) != 1:
+            return {"ok": False, "error_code": "AMBIGUOUS_TARGET", "need_reobserve": True,
+                    "detail": "Cần một mục tiêu duy nhất trong đúng nhóm điều khiển"}
+        item = matches[0]
+        ref = item["ref"]
+
+    state = ref_state(page, ref)
+    valid = state.get("connected") and state.get("fingerprint") == item.get("fingerprint")
+    el = ref_handle(page, ref) if valid else None
     if el is None:
         return {
             "ok": False,

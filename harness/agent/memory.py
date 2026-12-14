@@ -4,6 +4,7 @@ from __future__ import annotations
 import re
 from typing import Any, Mapping
 
+from harness.agent import special
 from harness.runtime.memory_schema import ensure_memory_structure
 from harness.runtime.types import Snapshot
 
@@ -106,6 +107,18 @@ def update_memory(
     statuses = list(snapshot.get("statuses") or [])
     step = int((ctx or {}).get("step_index") or 0)
     events = _read_page_events(memory, ctx)
+
+    # Hồ sơ và quy chế chỉ có hiệu lực trong Buồng Khí Áp của phiên này.
+    facts = memory["verified_facts"]
+    if isinstance(facts, dict):
+        in_room = special.is_special_room(snapshot)
+        if events["room_changed"] or not in_room:
+            facts.pop(special.DOSSIER, None)
+            facts.pop(special.RULES, None)
+        if in_room and (document := special.read_document(snapshot)):
+            key, body = document
+            _put_verified(memory, key, body, channel="dom_text", step=step,
+                          exact_text=body, durability="ephemeral")
 
     # [Bước TODO 3.1] — Trích dữ kiện bền (`durability="durable"`, `channel="dom_text"`) từ Khay ví
     # (tài khoản nhận cọc `TK-...`, mức cọc quy định) & Ngăn thẻ đồng (chữ số ngăn kệ).
