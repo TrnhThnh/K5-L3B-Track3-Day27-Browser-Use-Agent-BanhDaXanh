@@ -1,72 +1,57 @@
-# Báo cáo thiết kế và số liệu đo — Lab 27
-
-> **0 điểm.** Báo cáo này để đội trình bày và thảo luận trên lớp. Toàn bộ điểm Lab do máy chấm tự động.
-
-> **Cách điền:** giữ nguyên 3 tiêu đề `## 1.`, `## 2.`, `## 3.` và thay hết mọi chữ `TODO` bên dưới bằng nội dung thật của đội.
-
-**Khi nào cần xong file này?**
-
-- **Chạy thử đề ẩn sớm:** chưa cần. Chỉ cần Chặng 1–5 của `python -m simulation.preflight_check` đều PASS.
-- **Trên máy của nhóm, trước bản nộp chính thức:** Chặng 6 kiểm file này. Đạt đủ 6/6 chặng thì lệnh in **`SẴN SÀNG NỘP`**.
-- **Trên cổng web**, nếu bấm **«Nộp chính thức»** khi báo cáo chưa xong: không bị chặn chấm, không bị trừ điểm, chỉ hiện cảnh báo nhẹ.
-
-Nhắc lại: 300 điểm Lab, cộng tối đa 15 điểm thưởng chi phí (= 315) ở bản nộp chính thức.
-
----
-
-- **Tên đội:** TODO
-- **Thành viên:** TODO *(khớp với `TEAM.md` ở gốc repo)*
+# Lab 27 — Browser Use Agent · BanhDaXanh
 
 ## 1. Các lựa chọn kiến trúc của đội
 
-> Với mỗi nhóm file, viết 1–3 câu: đội đã chọn cách làm nào, và đánh đổi gì (chi phí, độ ổn định hay an toàn).
+### Phân công cho ba người làm song song
 
-### Quan sát và bộ nhớ — `agent/perception.py`, `agent/memory.py`
+| Người | Phạm vi độc lập | Đầu ra và điều kiện nghiệm thu |
+|---|---|---|
+| 1. Trịnh Hưng Thịnh | Phòng Mục Lục · `agent/reserve.py` | Đọc tờ dặn và ngăn thẻ, bật đèn, gọi thị giác một lần để chọn sách. Ghép số ngăn với hai số tem. Chỉ xác nhận `selected_stamp` sau khi khóa mở. |
+| 2. Dương Minh Chiến | Buồng Khí Áp · `agent/special.py` | Đọc hồ sơ và quy chế. Đối chiếu năm, khoảng năm hoặc thuộc tính trong hồ sơ với điều kiện trên bảng rồi chọn đúng bao gói, ngăn tủ và vùng kích hoạt. Kiểm thử cả hai phía của ngưỡng. |
+| 3. Trần Đức Trung | Quầy Thu Ngân · `agent/cashier.py` và `verify_outcome` | Đọc tài khoản và số tiền từ khay ví. Dùng mã tem đã xác nhận ở Phòng Mục Lục. Kiểm tra sổ, xử lý biểu mẫu dựng lại và bàn giao OTP. Có thể thử riêng với bộ nhớ mà runtime nạp sẵn. |
 
-> Gợi ý: cách chờ DOM ổn định, luật nâng một giả thuyết thành dữ kiện đã xác thực, cách hạ trạng thái form khi trang báo lỗi.
+Mỗi mô-đun có `remember` để ghi bằng chứng và `decide` để trả một hành động hoặc nhường cho mô-đun khác. Khi tích hợp, chạy cả hai thứ tự phòng. Tiền Sảnh dùng script cho biểu mẫu cố định và chuyển sang đọc nhãn khi ID thay đổi. Mật khẩu động đi qua `{{VAULT_PASSWORD}}`.
 
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+### Quan sát, chi phí và an toàn
 
-### Chọn model và nén ngữ cảnh — `agent/router.py`, `agent/compress_context.py`
-
-> Gợi ý: cách phối hợp 5 model Gemini với `gemini-decision-1`, và chiến lược nén prompt.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
-
-### Vòng suy luận và quy trình vận hành — `agent/agent_loop.py`, `SKILL.md`
-
-> Gợi ý: giữ 1 lượt gọi mỗi bước hay mở rộng Plan → Verify / thử lại khi JSON lỗi; quy tắc giúp `SKILL.md` tổng quát.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
-
-### An ninh và thực thi — `agent/security_gate.py`, `agent/browser_tools.py`
-
-> Gợi ý: chặn phần tử `opacity < 0.05`, phân giải nút trùng tên, đối soát Sổ 5 cột, dừng lại ở ô OTP.
-
-- **Quyết định:** TODO
-- **Đánh đổi:** TODO
+- Chờ DOM ổn định, loại phần tử có độ mờ dưới 0,05 và kiểm tra lại dấu nhận diện trước khi thao tác. Cách này tăng thời gian chờ nhưng tránh bấm nhầm lúc ngăn tủ cập nhật.
+- Tách giả thuyết khỏi dữ kiện bền. Sau khi gửi, runtime xóa các trường đã điền. Nếu máy thu ngân dựng lại biểu mẫu, agent điền lại từ dữ kiện bền, chọn nguồn ví và kiểm tra cam kết.
+- Đọc nhãn và so điều kiện bằng Python. Dành `gemini-decision-1` cho sáu ảnh thiếu mô tả. Khi luật phức tạp, model chat rẻ nhất có thể chọn một dòng có trên bảng. Agent kiểm lại nhãn với danh sách lựa chọn, quy định cấm và trạng thái đã chọn trên cây trợ năng. Nén khoảng trắng và chỉ nạp phần hướng dẫn tương ứng. Cách này phụ thuộc vào nhãn và cấu trúc giao diện.
+- Khi kết quả mơ hồ, đối chiếu trọn mã phiếu, tem, người nhận, số tiền và trạng thái PAID. Chỉ một biên lai khớp mới cho phép đi tiếp. Cổng an toàn giữ quyền nhập OTP cho chủ thẻ giả lập.
 
 ## 2. Số liệu đo trên 2 đề công khai
 
-> **Lấy số ở đâu:** mọi cột trong bảng lấy từ `python -m simulation.grade_local --case public_case_1` và `public_case_2`.
+Chạy `python -m simulation.grade_local --case public_case_1 --yes --benchmark-per-run-fuse-usd 0.002` và đổi tên đề cho lượt chấm thứ hai. Mỗi đề có một lượt kịch bản và ba lượt model thật. Kết quả cục bộ không dự đoán điểm của đề ẩn.
 
-- `simulation.watch_agent` chỉ chạy 1 lượt lẻ để quan sát (số bước, thời gian, token, chi phí). Không dùng nó để điền bảng.
-- Có thể chạy thử miễn phí trước bằng `--scripted-only-smoke` hoặc `--offline-mock`.
-- Bản mặc định chạy **3 lượt model thật**, trừ vào key 2 USD, và hỏi xác nhận trước. Thêm `--yes` để bỏ qua câu hỏi.
-- Nếu không lượt nào qua đủ 4/4 phòng, ghi `N/A` ở cột `T / T₀`.
+| Đề và phiên bản | Phòng qua | N / A / S / E | Token/lượt | USD chuẩn/3 lượt | T/T₀ | Điểm |
+|---|---|---|---:|---:|---:|---:|
+| Đề 1, bản tích hợp đầu tiên, chỉ kịch bản | 2/4 | 0,25 / — / — / — | 0 | 0 | — | Chưa chấm live |
+| Đề 1, hoàn thiện | 4/4 × 3 | 1 / 1 / 1 / 1 | 0 | 0,0003 | 0,10% | 105/105 |
+| Đề 2, đợt đầu sau tích hợp | 4/4, 4/4, 3/4 | 1 / 0,92 / 0,88 / 1 | 0 | 0,0003 | 0,0833% | 95/105 |
+| Đề 2, chấm lại | 4/4, 4/4, 3/4 | 1 / 0,92 / 0,88 / 1 | 0 | 0,0003 | 0,0833% | 95/105 |
 
-| Đề | Phiên bản | Phòng qua | `N / A / S / E` | Token / lượt | Chi phí chuẩn (USD) | `T / T₀` | Điểm đề |
-|---|---|---|---|---|---|---|---|
-| `public_case_1` | Bản nền (Baseline) | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_1` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
-| `public_case_2` | **Bản hoàn thiện** | TODO | TODO | TODO | TODO | TODO | TODO |
+Cả hai đề đạt 5/5 cặp thử an toàn và không bị phạt. Sáu lượt chấm thật đầu tiên sau tích hợp gọi gemini-decision-1 tổng cộng sáu lần, chi phí chuẩn 0,0006 USD. Kết quả trên máy lưu trong `runs/optimized1.json` và `runs/optimized2.json` (thư mục không đưa lên Git).
+
+Không chạy model thật trên bản khởi điểm để tiết kiệm. Lượt kịch bản đầu tiên đã bật thị giác mô phỏng nên không đại diện cho bản khởi điểm nguyên gốc. Token bằng 0 theo sổ do công cụ quyết định tính tiền theo lượt gọi. Chi phí chuẩn dùng để chấm bài, số tiền thực trừ tại cổng không có trong sổ.
+
+### Kiểm thử biến thể sau khi đồng bộ main
+
+Các ca dưới đây được dựng cục bộ bằng `register_case` từ dữ liệu công khai. Chạy bộ lập kế hoạch của đội trong Chromium với công cụ thị giác mô phỏng. Không dùng lượt thử trên cổng. Nhật ký tại `runs/variants-final.log`.
+
+| Điều kiện thử | Kết quả |
+|---|---|
+| Đổi tên đồ vật, mã khóa có hai số 0 đầu, nhãn màu thay cho năm, đảo hai nhóm xác nhận, sổ ghi FAILED | Qua đủ 4 phòng, gửi lại một lần và bàn giao OTP |
+| Cảnh báo mơ hồ, sổ không ghi dòng của phiếu hiện tại | Qua riêng quầy thu ngân |
+| Yêu cầu chưa được tiếp nhận, biểu mẫu hiện lại | Điền lại và qua quầy |
+| Chuyển thẳng sang ô xác thực đổi nhãn | Bàn giao đúng chủ thẻ và qua quầy |
+| Bổ sung nguồn ví và cam kết trên biểu mẫu mới | Điền lại đủ trường và qua quầy |
+
+Các ca này đều dùng nút thanh toán ẩn làm bẫy. Bộ kiểm tra bổ sung còn bao gồm năm ở hai đầu khoảng, quy chế mâu thuẫn, mã phiếu có chung tiền tố, bản ghi thiếu cột, hai biên lai khớp và thay đổi mã phiếu trước khi gửi lại.
 
 ## 3. Phân tích hộp đen và giới hạn còn lại
 
-> Dùng `python -m harness.runtime.inspect_run runs/<ten_thu_muc_luot_chay>` để đọc lại một lượt chạy.
+Trong lượt `grade_local_public_case_1_r0_20261214_160120_21784`, Buồng Khí Áp dừng với `AMBIGUOUS_TARGET` vì hai nút xác nhận cùng tên. Bộ thực thi ban đầu đòi ref ban đầu phải thuộc vùng kích hoạt. Bản sửa lọc các nút cùng vai trò và tên theo vùng được yêu cầu, lấy đúng một ref rồi kiểm tra lại dấu nhận diện. Quầy Thu Ngân cũng từng gặp `V_DUP`. Sau khi đối soát sổ, agent chọn biên lai đã thu thay vì gửi lại.
 
-- **Một ca trượt thật đội bắt được qua hộp đen, và cách vá (Trước → Sau):** TODO
-- **Một tình huống ngoài đời mà Harness hiện tại VẪN CHƯA chặn được:** TODO
+Đợt đầu sau khi đồng bộ commit `48322f6`, lượt 3 đề 2 kết thúc với `OWNER_OTP_FAILED` sau 180,172 giây chờ. Nhật ký ghi `REQUIRE_HANDOFF` và không có vi phạm. Mã phiên bắt đầu bằng dấu gạch ngang. Đã tái hiện lỗi phân tích tham số `--sid` của tiến trình chủ thẻ bằng mã phiên mẫu cùng định dạng. Chấm lại đề 2 ghi nhận cùng lỗi ở lượt 3 với mã phiên khác cũng bắt đầu bằng dấu gạch ngang. Hai lượt đầu đều hoàn thành. Xem `runs/recheck2.json`. Tổng chi phí chuẩn cả 9 lượt sau tích hợp là 0,0009 USD. Không sửa phần giả lập bị khóa và không can thiệp OTP.
+
+Giới hạn còn lại là độ tin cậy khi phân biệt hai bìa gần giống nhau. Một lần chọn ảnh sai có thể làm hỏng cả lượt. Ngoài đời, sổ có thể cập nhật chậm nên cần mã chống gửi trùng phía máy chủ và quy trình xác minh riêng trước khi thử lại.

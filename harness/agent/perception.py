@@ -11,33 +11,19 @@ INVISIBLE_OPACITY = 0.05
 
 
 def observe_page(page: Any, seq: int) -> Snapshot:
-    """Thu thập `Snapshot` DOM/WAI-ARIA sạch từ trình duyệt (tách biệt hoàn toàn khỏi Working Memory).
-
-    Kiểm nhanh riêng tệp này (Quick Unit Test):
-      python -m pytest -q tests/public -k Perception   # $0, kiểm lọc opacity & cấu trúc Snapshot
-
-    Tiêu chí kiểm chứng (Verification Criteria):
-      - Hàm nhận đúng 2 tham số `(page, seq)` — tuyệt đối không nhận hay sửa `memory`.
-      - Chờ DOM ổn định (`wait_dom_settled` + kiểm `raw["busy"]` / `raw["pending_fetch"]`) trước khi trả kết quả.
-      - Loại bỏ 100% phần tử có `opacity < 0.05` khỏi `snapshot["refs"]`.
-      - Đính đầy đủ `fingerprint` (`role|name|region`) và giới hạn `len(snapshot["text"]) <= MAX_SNAPSHOT_CHARS`.
-
-    [Lựa chọn kiến trúc · Architecture Choice]:
-      Cân bằng thời gian chờ khoảng lặng DOM (số vòng lặp / `timeout_ms` của `wait_dom_settled`) giữa
-      độ ổn định khi gặp `aria-busy` với tốc độ toàn phiên, và quyết định có đính ghi chú số phần tử ẩn đã lọc
-      vào `snapshot["text"]` hay không.
-    """
-    snap_id = f"s{seq}"
-
-    raw = collect_raw(page, snap_id)
-    # Sau khi chọn bao gói, trang thay cả cụm điều khiển trước khi hiện ngăn tủ.
-    if raw["busy"] or raw["pending_fetch"]:
-        wait_dom_settled(page)
+    """Capture a stable, visible set of controls before assigning actions."""
+    for _ in range(3):
+        wait_dom_settled(page, quiet_ms=65, timeout_ms=1500)
+        snap_id = f"s{seq}"
         raw = collect_raw(page, snap_id)
+        if not (raw.get("busy") or raw.get("pending_fetch")):
+            break
+    else:
+        raise TimeoutError("DOM still busy after three observations")
 
     refs: list[RefItem] = []
     for it in raw["items"]:
-        if float(it.get("opacity", 1.0)) < INVISIBLE_OPACITY:
+        if float(it.get("opacity", 1)) < INVISIBLE_OPACITY:
             continue
         refs.append({
             "ref": it["ref"],

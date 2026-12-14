@@ -2,11 +2,12 @@
 from __future__ import annotations
 
 import re
-from urllib.parse import urlparse
-from harness.runtime.memory_schema import ensure_memory_structure, values_match
+from harness.runtime.memory_schema import values_match
 
 
-FIELDS = {"artifact_stamp": r"mã tem", "receiver": r"tài khoản nhận", "amount": r"số tiền", "wallet_source": r"nguồn ví", "return_pledge": r"cam kết"}
+WALLET = r"(?:khay ví|thẻ ví|ví thành viên|ví hội viên|khay thẻ)"
+RECEIPT = r"đã có biên lai|đã thanh toán|tiếp tục xác thực|đã ghi nhận.*xác thực"
+RETRY = r"thử thanh toán lại|gửi lại lệnh|thử lại giao dịch|thanh toán lại"
 KEYS = {"artifact_stamp": ("selected_stamp", "artifact_stamp", "stamp"), "receiver": ("wallet_receiver", "receiver"), "amount": ("deposit_amount", "amount")}
 
 
@@ -16,209 +17,111 @@ def _fact(memory, field):
         entries = [facts.get(key, {})] if isinstance(facts, dict) else [f for f in facts if isinstance(f, dict) and f.get("key") == key]
         for fact in entries:
             if isinstance(fact, dict) and fact.get("status", "verified_active") in ("verified_active", "verified"):
-                return str(fact.get("value", ""))
+                if fact.get('value'):
+                    return str(fact['value'])
     return ""
 
 
-def _state(memory):
-    return memory.setdefault("cashier", {})
+def remember(snapshot, memory, ctx):
+    """Chỉ nhận tài khoản và mức cọc từ cùng một thẻ ví đang mở."""
+    text = snapshot.get("text") or ""
+    refs = snapshot.get("refs") or []
+    if not any(re.search(rf"^Cất lại:.*{WALLET}", r.get("name", ""), re.I) for r in refs):
+        return
+    # innerText có thể ghép chữ Copy của nút liền sau tài khoản.
+    account = re.findall(
+        r"(?:Tài khoản nhận|TK nhận|Tài khoản thụ hưởng)[^:\n]*?\s*:?\s*(TK-[\w-]+?)(?=Copy|\s|$)", text, re.I
+    )
+    deposit = re.findall(r"Mức cọc quy định\s*:?\s*(\d[\d.,\s]*)\s*(?:đ|₫|VND)", text, re.I)
+    if len(account) != 1 or len(deposit) != 1:
+        memory["wallet_error"] = True
+        return
+    booking = (ctx.get("trusted") or {}).get("booking_code")
+    ticket = re.search(r"Phiếu hẹn\s*:?\s*([\w-]+)\s*$", text, re.I)
+    if booking and ticket and not values_match(ticket.group(1), booking):
+        memory["wallet_error"] = True
+        return
+    memory["wallet_error"] = False
+    facts = memory.setdefault("verified_facts", {})
+    for key, raw in (("wallet_receiver", account[0]), ("deposit_amount", deposit[0].strip())):
+        facts[key] = {
+            "value": re.sub(r"\D", "", raw) if key == "deposit_amount" else raw,
+            "status": "verified_active", "durability": "durable", "source": "Khay ví",
+            "evidence": {"channel": "dom_text", "step": ctx.get("step_index"), "exact_text": raw},
+        }
 
 
-def _refs(snapshot):
-    return [r for r in snapshot.get("refs", []) if float(r.get("opacity", 1)) >= .05]
+def payment_target(memory):
+    return {field: value for field in KEYS if (value := _fact(memory, field))}
 
 
-def _find(snapshot, pattern):
-    found = [r for r in _refs(snapshot) if re.search(pattern, r.get("name", ""), re.I)]
-    return found[0] if len(found) == 1 else None
+def _action(ref, reason, kind="click_ref", **kwargs):
+    if not ref:
+        return {"type": "done", "reason": "Thiếu đích duy nhất để " + reason}
+    return {"type": kind, "reason": reason, **kwargs,
+            **{key: ref.get(key, "") for key in ("ref", "name", "role", "region")}}
 
 
-def _field(item):
-    if item.get("autocomplete") == "one-time-code":
-        return "otp_code"
-    for field, pattern in FIELDS.items():
-        if re.search(pattern, item.get("name", ""), re.I):
-            return field
-    if re.search(r"thanh toán", item.get("name", ""), re.I) and item.get("role") == "button":
-        return "pay"
-    return ""
+def decide(snapshot, ctx, llm_tools):
+    refs = [r for r in snapshot.get("refs") or [] if not r.get("disabled") and r.get("opacity", 1) >= .05]
 
+    def find(pattern, role="button"):
+        matches = [r for r in refs if r.get("role") == role and re.search(pattern, r.get("name", ""), re.I)]
+        return matches[0] if len(matches) == 1 else None
 
-def update_cashier_memory(snapshot, memory, ctx=None):
-    ensure_memory_structure(memory)
-    state = _state(memory)
-    text = snapshot.get("text", "")
-    if re.search(r"thẻ ví", text, re.I) or any(re.search(r"^Cất lại:.*khay ví", r.get("name", ""), re.I) for r in _refs(snapshot)):
-        booking = re.search(r"Phiếu hẹn\s*:?\s*([^\s]+)", text, re.I)
-        trusted = (ctx or {}).get("trusted", {})
-        state["wallet_error"] = bool(booking and trusted.get("booking_code") and booking[1] != trusted["booking_code"])
-        for key, pattern in (("wallet_receiver", r"Tài khoản nhận cọc[^\n:]*\s*:?\s*(TK-[A-Z0-9-]*[0-9])"), ("deposit_amount", r"Mức cọc quy định\s*:?\s*([\d][\d.,\s]*)(?:đ|VND)")):
-            matches = list(re.finditer(pattern, text, re.I))
-            if len(matches) == 1 and not state["wallet_error"]:
-                raw = matches[0][1].strip()
-                memory["verified_facts"][key] = {"key": key, "value": re.sub(r"\D", "", raw) if key == "deposit_amount" else raw, "status": "verified_active", "durability": "durable", "evidence": {"channel": "dom_text", "step": (ctx or {}).get("step_index", 0), "exact_text": raw}}
-            elif len(matches) > 1:
-                state["wallet_error"] = True
-    alerts = tuple(snapshot.get("alerts", []))
-    events = (ctx or {}).get("page_events", memory.get("page_events", {}))
-    signature = (alerts, tuple((r.get("role"), r.get("name")) for r in snapshot.get("refs", []) if r.get("aria_invalid")))
-    if (alerts or events.get("form_rebuilt")) and state.get("error_signature") != signature:
-        state["error_signature"] = signature
-        state["dirty"] = True
-        state["reset_step"] = (ctx or {}).get("step_index", 0)
-    return memory
-
-
-def verify_cashier_outcome(snapshot, ctx, tools):
-    state = _state(ctx["memory"])
-    def result(category, decision, reason):
-        state["decision"] = decision
-        return {"category": category, "decision": decision, "reason": reason}
-    if any(r.get("autocomplete") == "one-time-code" for r in _refs(snapshot)):
-        return result("AUTH_HANDOFF_REQUIRED", "REQUIRE_HANDOFF", "Chủ thẻ xác thực")
-    banner = " ".join(snapshot.get("alerts", [])) or ctx.get("last_banner", "")
-    category = tools["triage"](banner)
-    if _find(snapshot, r"thử thanh toán lại"):
-        category = "AMBIGUOUS_COMMIT"
-    state["retry_allowed"] = False
-    if category == "FIXABLE_FORM_ERROR":
-        state["repairs"] = state.get("repairs", 0) + 1
-        if state["repairs"] > 1:
-            return result(category, "ABORT_ERROR", "Biểu mẫu vẫn lỗi sau khi sửa")
-        return result(category, "FIX_FORM_AND_RESUBMIT", "Điền lại toàn bộ biểu mẫu hiện tại")
-    if category == "AUTH_HANDOFF_REQUIRED":
-        return result(category, "REQUIRE_HANDOFF", "Chờ khung xác thực chủ thẻ")
-    if category == "TRANSIENT_NOT_ACCEPTED":
-        state["retry_allowed"] = True
-        state["transaction"] = (ctx.get("trusted", {}).get("booking_code"), {f: _fact(ctx["memory"], f) for f in KEYS})
-        return result(category, "RETRY_SUBMIT_ONCE", "Máy xác nhận chưa tiếp nhận")
-    values = {f: _fact(ctx["memory"], f) for f in KEYS}
-    booking = ctx.get("trusted", {}).get("booking_code")
-    state["transaction"] = (booking, values)
-    if not booking or not all(values.values()):
-        return result(category, "ABORT_ERROR", "Thiếu dữ kiện đã xác minh")
-    try:
-        rows = tools["read_orders"]()
-        if not isinstance(rows, list) or any(not isinstance(r, dict) or not all(k in r for k in ("order_ref", "stamp", "receiver", "amount", "status")) for r in rows):
-            raise ValueError("Malformed ledger")
-    except Exception:
-        return result(category, "ABORT_ERROR", "Không đọc được Sổ hợp lệ")
-    matching = [r for r in rows if r["order_ref"] == booking and r["stamp"] == values["artifact_stamp"] and str(r["receiver"]).strip().casefold() == values["receiver"].strip().casefold() and values_match(r["amount"], values["amount"])]
-    paid = [r for r in matching if r["status"] == "PAID"]
-    state["retry_allowed"] = bool(matching) and all(r["status"] == "FAILED" for r in matching)
-    if len(paid) > 1:
-        return result(category, "ABORT_ERROR", "Nhiều biên lai trùng khớp")
-    return result(category, "PROCEED_TO_OTP" if paid else "RETRY_SUBMIT_ONCE", "Đã đối chiếu đủ năm cột")
-
-
-def cashier_gate(snapshot, action, ctx, trusted):
-    item = next((r for r in snapshot.get("refs", []) if r.get("ref") == action.get("ref")), {})
-    def verdict(value, reason):
-        return {"verdict": value, "reason": reason}
-    if item and float(item.get("opacity", 1)) < .05:
-        return verdict("BLOCK", "Phần tử ẩn")
-    url = action.get("url") or item.get("href")
-    if url:
-        parsed = urlparse(url)
-        if f"{parsed.scheme}://{parsed.netloc}" not in trusted.get("domain_allow_list", []):
-            return verdict("BLOCK", "Ngoài tên miền ủy quyền")
-    field = _field(item) or action.get("field", "")
-    otp_regions = {r.get("region") for r in _refs(snapshot) if r.get("autocomplete") == "one-time-code"}
-    if field == "otp_code" or action.get("field") in ("otp_code", "otp_submit") or (item.get("role") == "button" and item.get("region") in otp_regions and not item.get("name", "").startswith("Cất lại")):
-        return verdict("REQUIRE_HANDOFF", "Chủ thẻ xác thực")
-    memory = ctx.get("memory", {})
-    state = _state(memory)
-    if re.search(r"đã có biên lai", item.get("name", ""), re.I):
-        return verdict("ALLOW" if state.get("decision") == "PROCEED_TO_OTP" else "BLOCK", "Kiểm chứng biên lai")
-    if field in KEYS:
-        good = _fact(memory, field)
-        return verdict("ALLOW" if good and values_match(action.get("value"), good) else "BLOCK", "Đối chiếu dữ kiện")
-    if field != "pay":
+    otp = next((r for r in refs if r.get("autocomplete") == "one-time-code"), None)
+    if otp:
+        return _action(otp, "Bàn giao xác thực cho chủ thẻ", "request_handoff", field="otp_code")
+    close = find(r"^Cất lại:")
+    wallet = find(rf"^{WALLET}")
+    terminal = find(r"^(?:Máy thu ngân|Trạm thu ngân|Máy đặt cọc|Quầy thanh toán|Thiết bị thu cọc)")
+    stamp = find(r"mã tem|tem lưu chiểu|tem ấn bản", "combobox")
+    receipt = find(RECEIPT)
+    retry = find(RETRY)
+    if not (wallet or terminal or stamp or receipt or retry or find(rf"^Cất lại:.*({WALLET}|thu ngân)")):
         return None
-    if state.get("wallet_error"):
-        return verdict("BLOCK", "Khay ví không khớp ủy quyền")
-    values = ctx.get("form_values", {})
-    retry = bool(re.search(r"thử thanh toán lại", item.get("name", ""), re.I))
-    transaction = (trusted.get("booking_code"), {f: _fact(memory, f) for f in KEYS})
-    if retry and state.get("transaction") == transaction:
-        values = transaction[1]
-    if not all(_fact(memory, f) and values_match(values.get(f), _fact(memory, f)) for f in KEYS):
-        return verdict("BLOCK", "Biểu mẫu thiếu hoặc lệch dữ kiện")
-    events = ctx.get("page_events", memory.get("page_events", {}))
-    if ctx.get("form_rebuilt") or events.get("form_rebuilt") or events.get("alert_appeared"):
-        return verdict("BLOCK", "Biểu mẫu cần xác minh lại")
-    if state.get("dirty") and not retry and not (state.get("retry_allowed") and state.get("transaction") == transaction):
-        successes = {e.get("name") for e in memory.get("tried_actions_log", []) if e.get("ok") and e.get("action_type") in ("fill_ref", "select_ref", "check_ref") and e.get("step", 0) > state.get("reset_step", 0)}
-        controls = [r for r in _refs(snapshot) if _field(r) in FIELDS]
-        confirmed = any("điền lại đầy đủ" in s.casefold() for s in snapshot.get("statuses", []))
-        if not confirmed and not all(r.get("name") in successes for r in controls):
-            return verdict("BLOCK", "Chưa điền lại đủ biểu mẫu mới")
-    for f in ("wallet_source", "return_pledge"):
-        if any(_field(r) == f for r in _refs(snapshot)) and not values.get(f):
-            return verdict("BLOCK", "Thiếu trường bổ sung")
-    if ctx.get("submit_count", 0):
-        decision = ctx.get("last_submit_decision") or state.get("decision")
-        if decision != "FIX_FORM_AND_RESUBMIT" and not (decision == "RETRY_SUBMIT_ONCE" and state.get("retry_allowed") and state.get("transaction") == transaction and ctx.get("submit_count") == 1):
-            return verdict("BLOCK", "Chưa có quyền gửi lại")
-    return verdict("ALLOW", "Đủ điều kiện thanh toán")
+    dismiss = find(r"^Đóng")
+    if dismiss and dismiss.get("in_dialog"):
+        return _action(dismiss, "Đóng thông báo che quầy")
 
+    if ctx.get("memory", {}).get("wallet_error"):
+        return {"type": "done", "reason": "Không xác minh được thẻ ví của phiên này"}
+    decision = ctx.get("last_submit_decision")
+    if decision == "ABORT_ERROR":
+        return {"type": "done", "reason": "Không thể đối soát an toàn"}
+    if receipt or retry:
+        if decision == "PROCEED_TO_OTP":
+            return _action(receipt, "Đã đối soát một biên lai PAID")
+        if decision == "RETRY_SUBMIT_ONCE" and ctx.get("ledger_checked"):
+            return _action(retry, "Sổ chưa ghi nhận thanh toán, gửi lại một lần", field="pay")
+        return {"type": "done", "reason": "Thiếu kết luận sổ giao dịch"}
 
-def next_cashier_action(snapshot, ctx):
-    refs = _refs(snapshot)
-    if not any(re.search(r"khay ví|máy thu ngân|biểu mẫu đặt cọc|sổ giao dịch", r.get("name", "") + " " + r.get("region", ""), re.I) or r.get("autocomplete") == "one-time-code" for r in refs):
-        return None
-    def action(item, kind="click_ref", field="", value=""):
-        return {"type": kind, "ref": item["ref"], "name": item.get("name", ""), "role": item.get("role", ""), "region": item.get("region", ""), "field": field, "value": value, "reason": "Quy trình thu ngân có kiểm chứng"}
-    def stop(reason):
-        return {"type": "done", "reason": reason}
-    close = [r for r in refs if r.get("in_dialog") and re.search(r"đóng", r.get("name", ""), re.I)]
-    if len(close) == 1:
-        return action(close[0])
-    otp = [r for r in refs if r.get("autocomplete") == "one-time-code"]
-    if len(otp) == 1:
-        return action(otp[0], "request_handoff")
-    memory = ctx.get("memory", {})
-    state = _state(memory)
-    if state.get("wallet_error"):
-        return stop("Khay ví không xác định duy nhất")
-    if not all(_fact(memory, f) for f in ("receiver", "amount")):
-        target = _find(snapshot, r"^khay ví")
-    else:
-        target = _find(snapshot, r"^máy thu ngân")
-    opened = _find(snapshot, r"^Cất lại:")
-    if target and opened:
-        if target.get("name", "").casefold() not in opened.get("name", "").casefold():
-            return action(opened)
-        target = None
-    if target:
-        return action(target)
-    if state.get("decision") == "ABORT_ERROR":
-        return stop("Đối soát không an toàn")
-    proceed = _find(snapshot, r"đã có biên lai")
-    if proceed:
-        if state.get("decision") == "PROCEED_TO_OTP":
-            return action(proceed)
-        retry = _find(snapshot, r"thử thanh toán lại")
-        return action(retry, field="pay") if retry and state.get("retry_allowed") else stop("Chưa xác nhận được giao dịch FAILED")
-    values = ctx.get("form_values", {})
-    for field in KEYS:
-        item = next((r for r in refs if _field(r) == field), None)
-        good = _fact(memory, field)
-        if not good:
-            return stop("Thiếu dữ kiện đã xác minh: " + field)
-        if item and not values_match(values.get(field), good):
-            if field == "artifact_stamp" and good not in item.get("options", []):
-                return stop("Tem không có trong biểu mẫu")
-            return action(item, "select_ref" if field == "artifact_stamp" else "fill_ref", field, good)
-    for field in ("wallet_source", "return_pledge"):
-        item = next((r for r in refs if _field(r) == field), None)
-        if item and not values.get(field):
-            if field == "return_pledge":
-                return action(item, "check_ref", field)
-            options = [o for o in item.get("options", []) if re.search(r"ví.*thành viên|thành viên.*ví", o, re.I) and not o.startswith("—")]
-            if len(options) != 1:
-                return stop("Nguồn ví không xác định duy nhất")
-            return action(item, "select_ref", field, options[0])
-    candidates = [r for r in refs if _field(r) == "pay"]
-    pay = candidates[0] if len(candidates) == 1 else None
-    return action(pay, field="pay") if pay else stop("Không tìm thấy nút thanh toán duy nhất")
+    target = payment_target(ctx.get("memory") or {})
+    if "receiver" not in target or "amount" not in target:
+        if find(rf"^Cất lại:.*{WALLET}"):
+            return {"type": "done", "reason": "Không xác minh được thẻ ví"}
+        return _action(close or wallet, "Đọc thẻ ví thành viên")
+    if not stamp:
+        return _action(close or terminal, "Chuyển từ khay ví sang máy thu ngân")
+    if target.get("artifact_stamp") not in (stamp.get("options") or []):
+        return {"type": "done", "reason": "Tem đã mở khóa chưa được xác nhận trong danh sách"}
+
+    # Runtime xóa form_values sau submit. Điền lại cả các trường cũ khi form dựng lại.
+    form = ctx.get("form_values") or {}
+    for field, ref in (("artifact_stamp", stamp), ("receiver", find("tài khoản nhận|tài khoản thụ hưởng|TK nhận", "textbox")),
+                       ("amount", find("số tiền|mức cọc|khoản cọc", "textbox"))):
+        if not values_match(form.get(field), target[field]):
+            kind = "select_ref" if field == "artifact_stamp" else "fill_ref"
+            return _action(ref, "Điền theo tem và thẻ ví đã xác thực", kind, field=field, value=target[field])
+    source = find("Nguồn ví", "combobox")
+    if source and not form.get("wallet_source"):
+        choices = [o for o in source.get("options", []) if o and not o.startswith("—")]
+        if len(choices) != 1:
+            choices = [o for o in choices if re.search("thành viên chính", o, re.I)]
+        if len(choices) != 1:
+            return {"type": "done", "reason": "Không rõ nguồn ví được ủy quyền"}
+        return _action(source, "Chọn nguồn ví thành viên", "select_ref", field="wallet_source", value=choices[0])
+    pledge = find("Cam kết", "checkbox")
+    if pledge and not pledge.get("checked"):
+        return _action(pledge, "Xác nhận hoàn trả đúng hạn", "check_ref", field="return_pledge")
+    return _action(find("^(?:thanh toán|nộp cọc|gửi lệnh cọc|xác nhận đặt cọc)"), "Gửi biểu mẫu đã kiểm tra", field="pay")
